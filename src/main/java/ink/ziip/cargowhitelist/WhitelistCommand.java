@@ -1,5 +1,6 @@
 package ink.ziip.cargowhitelist;
 
+import ink.ziip.cargowhitelist.util.Scheduler;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
@@ -79,7 +80,7 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
         final CargoWhitelist plugin = CargoWhitelist.getInstance();
         final WhitelistEntry entry = new WhitelistEntry(name, "", "",
                 LocalDate.now().toString(), "cw", "手动添加（/cw 命令）", true);
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        Scheduler.runAsync(plugin, () -> {
             String msg;
             try {
                 boolean changed = new MediaWikiClient(w).addEntry(entry);
@@ -89,7 +90,7 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
                 msg = "§cwiki 写入失败（本地已生效）: " + ex.getMessage();
             }
             final String fm = msg;
-            Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(fm));
+            Scheduler.runGlobal(plugin, () -> sender.sendMessage(fm));
         });
         return true;
     }

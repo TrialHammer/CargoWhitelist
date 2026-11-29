@@ -154,8 +154,4 @@ public class WhitelistUpdateTask extends BaseTask {
         }
     }
 
-    @Override
-    public void stop() {
-        cancel();
-    }
 }
