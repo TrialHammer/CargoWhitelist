@@ -8,10 +8,12 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 
+import java.io.IOException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * /cw 管理命令：
@@ -28,7 +30,7 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (!(sender.isOp() || sender.hasPermission("cargowhitelist.admin"))) {
+        if (!sender.hasPermission("cargowhitelist.admin")) {
             sender.sendMessage("§c你没有权限。");
             return true;
         }
@@ -36,19 +38,25 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
             help(sender, label);
             return true;
         }
-        String sub = args[0].toLowerCase();
+        CargoWhitelist plugin = CargoWhitelist.getInstance();
+        String sub = args[0].toLowerCase(Locale.ROOT);
         switch (sub) {
             case "add":
                 return add(sender, label, args);
             case "remove":
                 return remove(sender, args);
             case "list":
-                sender.sendMessage("§e强制白名单(" + CargoWhitelist.getManualWhitelist().size() + "): "
-                        + String.join(", ", CargoWhitelist.getManualWhitelist()));
+                var manual = plugin.manualWhitelist();
+                sender.sendMessage("§e强制白名单(" + manual.size() + "): "
+                        + String.join(", ", manual.stream().sorted().toList()));
                 return true;
             case "reload":
-                CargoWhitelist.reloadAll();
-                sender.sendMessage("§a配置已重载。");
+                try {
+                    plugin.reloadAll();
+                    sender.sendMessage("§a配置已重载。");
+                } catch (IOException e) {
+                    sender.sendMessage("§c重载失败，未应用新配置：" + e.getMessage());
+                }
                 return true;
             default:
                 help(sender, label);
@@ -62,22 +70,22 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         final String name = args[1].trim();
-        if (!isValidName(name)) {
+        if (!CargoWhitelist.isValidName(name)) {
             sender.sendMessage("§c非法玩家名: " + name);
             return true;
         }
 
         // 本服立刻生效（强制白名单）
-        CargoWhitelist.addManual(name);
+        final CargoWhitelist plugin = CargoWhitelist.getInstance();
+        if (!setManual(sender, plugin, name, true)) return true;
         sender.sendMessage("§a已加入强制白名单: §f" + name + " §a（本服立即生效）");
 
         // 写 wiki 条目（从机读 wiki，因此在 wiki 上添加后所有从机都会放行）
-        final Config.Wiki w = CargoWhitelist.wiki;
+        final Config.Wiki w = plugin.wiki();
         if (!w.enabled || w.page == null || w.page.isEmpty()) {
             sender.sendMessage("§7wiki 未启用，未写 wiki 条目。");
             return true;
         }
-        final CargoWhitelist plugin = CargoWhitelist.getInstance();
         final WhitelistEntry entry = new WhitelistEntry(name, "", "",
                 LocalDate.now().toString(), "cw", "手动添加（/cw 命令）", true);
         Scheduler.runAsync(plugin, () -> {
@@ -86,8 +94,8 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
                 boolean changed = new MediaWikiClient(w).addEntry(entry);
                 msg = changed ? "§a已写入 wiki 条目: §f" + name : "§7wiki 中已存在该条目: §f" + name;
             } catch (Exception ex) {
-                plugin.getLogger().warning("[cw add] 写 wiki 失败: " + ex.getMessage());
-                msg = "§cwiki 写入失败（本地已生效）: " + ex.getMessage();
+                plugin.getLogger().warning("[cw add] 写 Wiki 失败（" + ex.getClass().getSimpleName() + "）");
+                msg = "§cWiki 写入失败（本地已生效），请查看服务端日志。";
             }
             final String fm = msg;
             Scheduler.runGlobal(plugin, () -> sender.sendMessage(fm));
@@ -101,7 +109,11 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         String name = args[1].trim();
-        CargoWhitelist.removeManual(name);
+        if (!CargoWhitelist.isValidName(name)) {
+            sender.sendMessage("§c非法玩家名。");
+            return true;
+        }
+        if (!setManual(sender, CargoWhitelist.getInstance(), name, false)) return true;
         sender.sendMessage("§a已从强制白名单移除: §f" + name + "§a（不影响同步白名单）");
         return true;
     }
@@ -113,20 +125,27 @@ public class WhitelistCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage("§e/cw reload §7- 重载配置");
     }
 
-    private static boolean isValidName(String s) {
-        return s.matches("^#?[A-Za-z0-9_]{1,32}$");
+    private static boolean setManual(CommandSender sender, CargoWhitelist plugin, String name, boolean add) {
+        try {
+            plugin.setManual(name, add);
+            return true;
+        } catch (IOException e) {
+            sender.sendMessage("§c无法保存手动名单，内容未变更：" + e.getMessage());
+            return false;
+        }
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (!sender.hasPermission("cargowhitelist.admin")) return List.of();
         List<String> out = new ArrayList<>();
         if (args.length == 1) {
             for (String s : SUBS) {
-                if (s.startsWith(args[0].toLowerCase())) out.add(s);
+                if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
             }
         } else if (args.length == 2 && (args[0].equalsIgnoreCase("add") || args[0].equalsIgnoreCase("remove"))) {
             for (Player p : Bukkit.getOnlinePlayers()) {
-                if (p.getName().toLowerCase().startsWith(args[1].toLowerCase())) out.add(p.getName());
+                if (p.getName().toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(p.getName());
             }
         }
         return out;

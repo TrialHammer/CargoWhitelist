@@ -55,9 +55,11 @@ public class TencentDocsClient {
 
     private final OkHttpClient client;
     private final Config.Tencent cfg;
+    private final int updatePeriod;
 
-    public TencentDocsClient(Config.Tencent cfg) {
+    public TencentDocsClient(Config.Tencent cfg, int updatePeriod) {
         this.cfg = cfg;
+        this.updatePeriod = updatePeriod;
         this.client = new OkHttpClient();
     }
 
@@ -365,7 +367,7 @@ public class TencentDocsClient {
         // 导出接口每用户每天限 9 次：用本地缓存避免重启/重试时重复消耗额度。
         java.io.File cache = new java.io.File(
                 CargoWhitelist.getInstance().getDataFolder(), "tencent-export-cache.xlsx");
-        long ttlMs = Math.max(600, CargoWhitelist.updatePeriod) * 1000L;
+        long ttlMs = Math.max(600, updatePeriod) * 1000L;
         if (cache.exists() && System.currentTimeMillis() - cache.lastModified() < ttlMs) {
             try {
                 return XlsxReader.read(java.nio.file.Files.readAllBytes(cache.toPath()));
@@ -663,7 +665,7 @@ public class TencentDocsClient {
         cfg.accessToken = root.getString("access_token");
         String nr = root.getString("refresh_token");
         if (nr != null && !nr.isEmpty()) cfg.refreshToken = nr;
-        CargoWhitelist.persistTencentTokens(cfg.accessToken, cfg.refreshToken);
+        CargoWhitelist.persistTencentTokens(cfg);
         CargoWhitelist.getInstance().getLogger().info("[Tencent] Access Token 已刷新");
     }
 

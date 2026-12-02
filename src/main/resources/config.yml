@@ -2,6 +2,8 @@
 #  CargoWhitelist 配置文件
 # ============================================================
 
+config-version: 1
+
 # 是否启用登录白名单拦截
 enabled: true
 
@@ -25,7 +27,7 @@ verified-players: ""
 revoked-players: ""
 
 # 说明：运行时可变的白名单数据（同步结果缓存、强制白名单、刷新后的 Token）
-# 已独立到 data.yml，插件运行时不会改写 config.yml，避免覆盖你手改的配置。
+# 已独立到 data.yml，插件仅在升级配置格式时改写 config.yml 并保留原件。
 # 白名单请用命令管理：/cw add <玩家>、/cw remove <玩家>、/cw list、/cw reload
 
 # ============================================================
@@ -39,7 +41,7 @@ tencent:
   open-id: ""
 
   # 访问令牌。ACCESS_TOKEN 会过期；若同时配置了 client-secret 与 refresh-token，
-  # 插件会在过期前自动刷新，并把新令牌写回本文件。
+  # 插件会在过期前自动刷新，并把新令牌写入 data.yml。
   access-token: ""
   refresh-token: ""
   client-secret: ""

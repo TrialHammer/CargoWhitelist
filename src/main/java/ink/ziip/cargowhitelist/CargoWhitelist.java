@@ -1,117 +1,136 @@
 package ink.ziip.cargowhitelist;
 
-import org.bukkit.Bukkit;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.File;
 import java.io.IOException;
-import java.util.ArrayList;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.TreeSet;
+import java.util.function.Consumer;
 
 public final class CargoWhitelist extends JavaPlugin {
-    private static final Set<String> whitelist = ConcurrentHashMap.newKeySet();
-    // 额外手动/强制白名单：始终生效，不受同步影响（永不被同步移除）
-    private static final Set<String> manualWhitelist = ConcurrentHashMap.newKeySet();
-
-    private static WhitelistUpdateTask whitelistUpdateTask;
+    private static final String KICK_DEFAULT = "§c你不在白名单中，请联系管理员申请。";
+    private static final String DATA_VERSION = "data-version";
     private static CargoWhitelist instance;
 
-    // config.yml：只读配置（运行时绝不写回，避免覆盖）
-    private static YamlConfiguration config;
-    private static File file;
-    // data.yml：运行时可变数据（同步白名单缓存、手动白名单、刷新后的 Token）
-    private static YamlConfiguration data;
-    private static File dataFile;
+    private volatile State state;
+    private ConfigDisk.Snapshot dataDisk;
+    private WhitelistUpdateTask syncTask;
 
-    // 原 wiki 抓取（从机 / 兜底）
-    public static String verifiedPlayers;
-    public static String revokedPlayers;
-    public static String kickedMessage;
-    public static int updatePeriod;
-    public static boolean enabled;
-
-    // 主从模式与腾讯文档 / wiki 配置
-    public static String mode;              // master | slave
-    public static Config.Tencent tencent = new Config.Tencent();
-    public static Config.Wiki wiki = new Config.Wiki();
+    record Settings(boolean enforce, String kick, String mode, int period, String verified, String revoked,
+                    Config.Tencent tencent, Config.Wiki wiki) {}
+    private record State(Settings settings, Set<String> synced, Set<String> manual) {}
 
     @Override
     public void onEnable() {
-        saveDefaultConfig();
-
         instance = this;
-        file = new File(getDataFolder(), "config.yml");
-        dataFile = new File(getDataFolder(), "data.yml");
-        config = YamlConfiguration.loadConfiguration(file);
-        data = loadData(dataFile);
-
-        applyConfig();
-
-        whitelistUpdateTask = WhitelistUpdateTask.getInstance();
-        whitelistUpdateTask.start();
-
-        if (CargoWhitelist.enabled)
-            Bukkit.getPluginManager().registerEvents(new PlayerListener(), this);
+        getServer().getPluginManager().registerEvents(new PlayerListener(), this);
 
         PluginCommand cw = getCommand("cw");
         if (cw != null) {
             WhitelistCommand exec = new WhitelistCommand();
             cw.setExecutor(exec);
             cw.setTabCompleter(exec);
-        } else {
-            getLogger().warning("未在 plugin.yml 中找到 cw 命令");
         }
 
-        getLogger().info("CargoWhitelist 已启用，模式: " + mode
-                + (CargoWhitelist.enabled ? "" : "（白名单拦截已关闭）"));
+        try {
+            reloadAll();
+        } catch (IOException e) {
+            getLogger().severe("白名单未加载，登录暂时关闭。请修复文件后从控制台运行 /cw reload。 " + e.getMessage());
+        }
     }
 
-    /** 从 config.yml + data.yml 载入所有运行时状态。 */
-    private void applyConfig() {
-        enabled = config.getBoolean("enabled", true);
-        verifiedPlayers = config.getString("verified-players", "");
-        revokedPlayers = config.getString("revoked-players", "");
-        kickedMessage = config.getString("kicked-message", "");
-        updatePeriod = config.getInt("update-period", 3600);
+    synchronized void reloadAll() throws IOException {
+        Path folder = getDataFolder().toPath();
+        var config = ConfigYaml.prepare(folder.resolve("config.yml"), ConfigYaml.resource(this, "config.yml"),
+                "config-version", Set.of("whitelist", "manual-whitelist"), (yaml, version) -> {
+                    // Before versioning, unspecified integrations were disabled in existing installs.
+                    if (!yaml.contains("mode")) yaml.set("mode", "slave");
+                    for (String integration : List.of("tencent", "wiki")) {
+                        if (!yaml.contains(integration) || yaml.isConfigurationSection(integration)) {
+                            String key = integration + ".enabled";
+                            if (!yaml.contains(key)) yaml.set(key, false);
+                        }
+                    }
+                });
+        YamlConfiguration yaml = config.yaml();
+        var disk = ConfigDisk.read(folder.resolve("data.yml"));
+        var data = disk.exists() ? ConfigYaml.parse(disk.original(), "data.yml") : new YamlConfiguration();
+        int version = ConfigYaml.version(data, DATA_VERSION);
+        if (version > 1) throw new IOException("data.yml 版本高于当前插件支持的版本");
 
-        mode = config.getString("mode", "slave").trim().toLowerCase();
-        if (!"master".equals(mode) && !"slave".equals(mode)) {
-            getLogger().warning("未知的 mode=" + mode + "，回退为 slave");
-            mode = "slave";
+        requireMap(yaml, "tencent");
+        requireMap(yaml, "wiki");
+        if (yaml.contains("enabled") && !yaml.isBoolean("enabled")) {
+            throw new IOException("config.yml 中的 enabled 必须为 true 或 false");
         }
-        loadTencentConfig();
-        loadWikiConfig();
-
-        // Token 运行时覆盖（自动刷新后写入 data.yml，避免改写 config.yml）
+        int period = yaml.getInt("update-period", 3600);
+        if (period < 1 || !yaml.isInt("update-period")) {
+            throw new IOException("config.yml 中的 update-period 必须为正整数");
+        }
+        String mode = yaml.getString("mode", "slave").trim().toLowerCase(Locale.ROOT);
+        if (!List.of("master", "slave").contains(mode)) throw new IOException("mode 必须为 master 或 slave");
+        var tencent = loadTencentConfig(yaml);
         String at = data.getString("access-token", "");
-        if (at != null && !at.isEmpty()) tencent.accessToken = at;
+        if (!at.isBlank()) tencent.accessToken = at;
         String rt = data.getString("refresh-token", "");
-        if (rt != null && !rt.isEmpty()) tencent.refreshToken = rt;
+        if (!rt.isBlank()) tencent.refreshToken = rt;
+        var settings = new Settings(yaml.getBoolean("enabled", true), yaml.getString("kicked-message", KICK_DEFAULT),
+                mode, period, yaml.getString("verified-players", ""), yaml.getString("revoked-players", ""),
+                tencent, loadWikiConfig(yaml));
+        Set<String> synced = names(data.contains("whitelist") ? data : yaml, "whitelist");
+        Set<String> manual = names(data.contains("manual-whitelist") ? data : yaml, "manual-whitelist");
+        boolean migrateData = !disk.exists() || version < 1
+                || !data.contains("whitelist") || !data.contains("manual-whitelist");
+        config.save(getLogger());
+        if (migrateData) {
+            data.set(DATA_VERSION, 1);
+            data.set("whitelist", sorted(synced));
+            data.set("manual-whitelist", sorted(manual));
+            disk = save(disk, data, ".v" + version);
+        }
 
-        // 白名单：优先 data.yml；若首次（data 无该键）则从 config.yml 迁移
-        List<String> wl = data.contains("whitelist")
-                ? data.getStringList("whitelist") : config.getStringList("whitelist");
-        List<String> ml = data.contains("manual-whitelist")
-                ? data.getStringList("manual-whitelist") : config.getStringList("manual-whitelist");
-
-        whitelist.clear();
-        whitelist.addAll(wl);
-        manualWhitelist.clear();
-        manualWhitelist.addAll(ml);
-
-        // 确保 data.yml 落地（迁移或创建）
-        data.set("whitelist", new ArrayList<>(whitelist));
-        data.set("manual-whitelist", new ArrayList<>(manualWhitelist));
-        saveData();
+        if (syncTask != null) syncTask.stop();
+        dataDisk = disk;
+        state = new State(settings, synced, manual);
+        syncTask = new WhitelistUpdateTask(this, settings);
+        syncTask.start();
     }
 
-    private void loadTencentConfig() {
+    private static void requireMap(YamlConfiguration config, String path) throws IOException {
+        if (config.contains(path) && !config.isConfigurationSection(path)) {
+            throw new IOException("config.yml 中的 " + path + " 必须为 YAML 映射");
+        }
+    }
+
+    private static Set<String> names(YamlConfiguration yaml, String path) throws IOException {
+        if (!yaml.contains(path)) return Set.of();
+        if (!yaml.isList(path)) throw new IOException(path + " 必须为名单列表");
+        Set<String> names = new TreeSet<>();
+        for (Object entry : yaml.getList(path)) {
+            if (!(entry instanceof String name) || !isValidName(name.trim())) {
+                throw new IOException(path + " 中有无效的玩家名");
+            }
+            names.add(name.trim());
+        }
+        return Set.copyOf(names);
+    }
+
+    static boolean isValidName(String name) {
+        return name != null && name.matches("^#?[A-Za-z0-9_]{1,32}$");
+    }
+
+    private static List<String> sorted(Set<String> names) {
+        return names.stream().sorted().toList();
+    }
+
+    private static Config.Tencent loadTencentConfig(YamlConfiguration config) {
         Config.Tencent t = new Config.Tencent();
         ConfigurationSection ts = config.getConfigurationSection("tencent");
         if (ts != null) {
@@ -147,10 +166,10 @@ public final class CargoWhitelist extends JavaPlugin {
                 t.sheets.add(spec);
             }
         }
-        tencent = t;
+        return t;
     }
 
-    private void loadWikiConfig() {
+    private static Config.Wiki loadWikiConfig(YamlConfiguration config) {
         Config.Wiki w = new Config.Wiki();
         ConfigurationSection ws = config.getConfigurationSection("wiki");
         if (ws != null) {
@@ -162,106 +181,89 @@ public final class CargoWhitelist extends JavaPlugin {
             w.summary = ws.getString("summary", w.summary);
             w.autoRevoke = ws.getBoolean("auto-revoke", true);
         }
-        wiki = w;
+        return w;
     }
 
     private static String asString(Object o) {
         return o == null ? "" : String.valueOf(o).trim();
     }
 
-    /** 重载 config.yml 与 data.yml，并重启同步任务以应用新的周期。 */
-    public static void reloadAll() {
-        config = YamlConfiguration.loadConfiguration(file);
-        data = loadData(dataFile);
-        instance.applyConfig();
-
-        if (whitelistUpdateTask != null) {
-            WhitelistUpdateTask.reset();
-            whitelistUpdateTask = WhitelistUpdateTask.getInstance();
-            whitelistUpdateTask.start();
-        }
-        instance.getLogger().info("CargoWhitelist 配置已重载");
-    }
 
     @Override
-    public void onDisable() {
-        if (whitelistUpdateTask != null) {
-            whitelistUpdateTask.stop();
-        }
+    public synchronized void onDisable() {
+        if (syncTask != null) syncTask.stop();
+        syncTask = null;
     }
 
-    public void addWhitelist(String name) {
-        whitelist.add(name);
+    String denial(String name) {
+        State current = state;
+        if (current == null) return "§c白名单暂不可用，请联系管理员。";
+        return !current.settings.enforce() || current.synced.contains(name) || current.manual.contains(name)
+                ? null : current.settings.kick();
     }
 
-    public void removeWhitelist(String name) {
-        whitelist.remove(name);
-    }
-
-    public boolean isWhitelisted(String name) {
-        return whitelist.contains(name) || manualWhitelist.contains(name);
-    }
-
-    public static Set<String> getManualWhitelist() {
-        return manualWhitelist;
-    }
-
-    /** 通过命令添加到“强制白名单”并立即生效（持久化到 data.yml）。 */
-    public static void addManual(String name) {
-        manualWhitelist.add(name);
-        whitelist.add(name);
-        data.set("manual-whitelist", new ArrayList<>(manualWhitelist));
-        saveData();
-    }
-
-    public static void removeManual(String name) {
-        manualWhitelist.remove(name);
-        data.set("manual-whitelist", new ArrayList<>(manualWhitelist));
-        saveData();
-    }
-
-    /** 当前内存白名单快照（含同步结果）。 */
-    public static List<String> snapshotWhitelist() {
-        return new ArrayList<>(whitelist);
+    Config.Wiki wiki() {
+        State current = state;
+        return current != null ? current.settings.wiki() : new Config.Wiki();
     }
 
     public static CargoWhitelist getInstance() {
         return instance;
     }
 
-    /** 同步结果缓存写入 data.yml（绝不改写 config.yml）。 */
-    public static void saveWhitelist(List<String> list) {
-        if (data == null) return;
-        data.set("whitelist", list);
-        saveData();
+    Set<String> manualWhitelist() {
+        State current = state;
+        return current == null ? Set.of() : current.manual;
     }
 
-    /** 刷新后的腾讯 Token 写入 data.yml。 */
-    public static void persistTencentTokens(String accessToken, String refreshToken) {
-        if (data == null) return;
-        data.set("access-token", accessToken);
-        if (refreshToken != null && !refreshToken.isEmpty()) {
-            data.set("refresh-token", refreshToken);
+    synchronized void setManual(String name, boolean add) throws IOException {
+        State old = state;
+        if (old == null) throw new IOException("请先修复配置并运行 /cw reload");
+        var names = new TreeSet<>(old.manual);
+        if (!(add ? names.add(name) : names.remove(name))) return;
+        updateData(data -> data.set("manual-whitelist", sorted(names)));
+        state = new State(old.settings, old.synced, Set.copyOf(names));
+    }
+
+    synchronized boolean applySync(WhitelistUpdateTask task, Set<String> active, Set<String> revoked) throws IOException {
+        if (task != syncTask) return false;
+        State old = state;
+        var names = new TreeSet<>(old.synced);
+        names.addAll(active);
+        names.removeAll(revoked);
+        if (!names.equals(old.synced)) {
+            updateData(data -> data.set("whitelist", sorted(names)));
+            state = new State(old.settings, Set.copyOf(names), old.manual);
         }
-        saveData();
+        return true;
     }
 
-    private static YamlConfiguration loadData(File f) {
-        if (!f.exists()) {
+    static void persistTencentTokens(Config.Tencent source) {
+        CargoWhitelist plugin = getInstance();
+        synchronized (plugin) {
+            State current = plugin.state;
+            if (plugin.syncTask == null || current == null || source != current.settings.tencent()) return;
             try {
-                if (f.getParentFile() != null) f.getParentFile().mkdirs();
-                f.createNewFile();
-            } catch (IOException ignored) {
+                plugin.updateData(data -> {
+                    data.set("access-token", source.accessToken);
+                    if (!source.refreshToken.isBlank()) data.set("refresh-token", source.refreshToken);
+                });
+            } catch (IOException e) {
+                plugin.getLogger().warning("无法保存刷新后的腾讯文档令牌。请检查 data.yml，避免重启后使用过期令牌。");
             }
         }
-        return YamlConfiguration.loadConfiguration(f);
     }
 
-    private static void saveData() {
-        if (data == null || dataFile == null) return;
-        try {
-            data.save(dataFile);
-        } catch (IOException ignored) {
-        }
+    private void updateData(Consumer<YamlConfiguration> change) throws IOException {
+        YamlConfiguration candidate = ConfigYaml.parse(dataDisk.original(), "data.yml");
+        change.accept(candidate);
+        dataDisk = save(dataDisk, candidate, null);
+    }
+
+    private ConfigDisk.Snapshot save(ConfigDisk.Snapshot disk, YamlConfiguration yaml, String suffix) throws IOException {
+        byte[] replacement = ConfigYaml.serialize(yaml);
+        Path backup = disk.save(replacement, suffix);
+        if (backup != null) getLogger().info("白名单文件升级备份 " + backup.getFileName());
+        return new ConfigDisk.Snapshot(disk.path(), replacement);
     }
 }
